@@ -1,3 +1,4 @@
+"""Local Electrical Flow backend. Start: python PowerFlowBackend.py"""
 import json
 import math
 from pathlib import Path
@@ -27,45 +28,65 @@ def solve(document):
     pp.runpp(net)
     if not net.converged:
         raise ValueError('Power Flow did not converge')
+
     results = {}
     for node_id, info in mapping['nodes'].items():
         kind, idx = info['element'], info['index']
         if kind == 'gen':
             row = net.res_gen.loc[idx]
-            results[node_id] = {'p_mw': row.p_mw, 'q_mvar': row.q_mvar,
-                                'vm_pu': row.vm_pu, 'va_degree': row.va_degree}
+            results[node_id] = {k: row[k] for k in row.index}
+        elif kind == 'ext_grid':
+            row = net.res_ext_grid.loc[idx]
+            bus = int(net.ext_grid.loc[idx, 'bus'])
+            results[node_id] = {**row.to_dict(),
+                                'vm_pu': net.res_bus.loc[bus, 'vm_pu'],
+                                'va_degree': net.res_bus.loc[bus, 'va_degree']}
         elif kind == 'bus':
             row = net.res_bus.loc[idx]
-            results[node_id] = {'vm_pu': row.vm_pu, 'va_degree': row.va_degree,
-                                'vn_kv': net.bus.loc[idx, 'vn_kv']}
+            results[node_id] = {**row.to_dict(), 'vn_kv': net.bus.loc[idx, 'vn_kv']}
+        elif kind == 'line':
+            results[node_id] = net.res_line.loc[idx].to_dict()
         elif kind == 'trafo':
-            row = net.res_trafo.loc[idx]
-            results[node_id] = {k: row[k] for k in ['p_hv_mw','q_hv_mvar','p_lv_mw',
-                'q_lv_mvar','pl_mw','ql_mvar','vm_hv_pu','vm_lv_pu','loading_percent']}
+            results[node_id] = net.res_trafo.loc[idx].to_dict()
         elif kind == 'load':
             row = net.res_load.loc[idx]
             bus = int(net.load.loc[idx, 'bus'])
-            results[node_id] = {'p_mw': row.p_mw, 'q_mvar': row.q_mvar,
+            results[node_id] = {**row.to_dict(),
                                 'vm_pu': net.res_bus.loc[bus, 'vm_pu'],
                                 'vn_kv': net.bus.loc[bus, 'vn_kv']}
         elif kind == 'switch':
             results[node_id] = {'closed': bool(net.switch.loc[idx, 'closed'])}
+
+    tables = {}
+    for name in ('res_bus', 'res_gen', 'res_ext_grid', 'res_line',
+                 'res_trafo', 'res_load'):
+        table = getattr(net, name)
+        tables[name] = table.reset_index().to_dict(orient='records')
     return clean({'converged': True, 'results': results,
-                  'buses': clean(net.res_bus.reset_index().to_dict(orient='records'))})
+                  'buses': tables['res_bus'], 'tables': tables})
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path not in ('/', '/index.html'):
+        # Only known static files in the project directory can be served.
+        paths = {
+            '/': ('PowerFlowDesign.html', 'text/html; charset=utf-8'),
+            '/index.html': ('PowerFlowDesign.html', 'text/html; charset=utf-8'),
+            '/PowerFlowDesign.html': ('PowerFlowDesign.html', 'text/html; charset=utf-8'),
+            '/PowerFlowDesign.css': ('PowerFlowDesign.css', 'text/css; charset=utf-8'),
+            '/PowerFlowDesign.js': ('PowerFlowDesign.js', 'text/javascript; charset=utf-8'),
+        }
+        if self.path not in paths:
             self.send_error(404)
             return
-        path = HERE / 'PowerFlowDesign.html'
+        filename, content_type = paths[self.path]
+        path = HERE / filename
         if not path.is_file():
-            self.send_error(404, 'Run create_PowerFlowDesign.py first')
+            self.send_error(404, f'Missing file: {filename}')
             return
         content = path.read_bytes()
         self.send_response(200)
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(content)))
         self.end_headers()
         self.wfile.write(content)
@@ -86,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             response = {'error': str(exc)}
             status = 422
-        payload = json.dumps(response, allow_nan=False).encode()
+        payload = json.dumps(response, allow_nan=False).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(payload)))
